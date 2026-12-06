@@ -1,202 +1,296 @@
 /*
- * HorizonOS v1.0 "Aurora"
- * gui/wm.c — Композитный оконный менеджер HorizonWM (рабочий стол, окна, панель задач, меню Пуск)
+ * HorizonOS 2.0.0 "Aurora Fluent Edition"
+ * gui/wm.c — Windows 10X Fluent Compositor, Taskbar, Start Menu, Action Center, 120Hz Cursor
  */
 
 #include "wm.h"
 #include "apps.h"
 #include "graphics.h"
-#include "kheap.h"
-#include "string.h"
-#include "rtc.h"
-#include "timer.h"
 #include "keyboard.h"
 #include "mouse.h"
-#include "speaker.h"
-#include "task.h"
+#include "timer.h"
+#include "rtc.h"
+#include "audio.h"
+#include "net.h"
+#include "vfs.h"
+#include "string.h"
 
-/* Цветовая тема HorizonOS "Aurora" */
-#define WM_COL_BG_TOP        RGB(10, 17, 38)
-#define WM_COL_BG_MID        RGB(19, 44, 84)
-#define WM_COL_BG_BOT        RGB(14, 66, 92)
-#define WM_COL_WIN_BG        RGB(22, 27, 42)
-#define WM_COL_WIN_BORDER    RGB(62, 82, 120)
-#define WM_COL_WIN_BORDER_HI RGB(92, 152, 255)
-#define WM_COL_TITLE_ACT_L   RGB(30, 68, 138)
-#define WM_COL_TITLE_ACT_R   RGB(44, 114, 178)
-#define WM_COL_TITLE_INACT   RGB(36, 43, 62)
+#define TITLEBAR_H    WM_TITLEBAR_HEIGHT
+#define TASKBAR_H     50
+#define TASKBAR_PAD_B 10
+#define MAX_NOTIFS    6u
+
+typedef struct {
+    char     title[48];
+    char     body[80];
+    uint32_t time_ms;
+} notif_item_t;
 
 typedef struct {
     const char *label;
-    uint32_t    color;
+    uint32_t    accent;
+    uint8_t     badge;
     void      (*launch)(void);
-} desktop_shortcut_t;
+} dock_app_t;
 
-static wm_window_t *windows[WM_MAX_WINDOWS];
-static uint32_t     window_count = 0u;
-static uint32_t     next_win_id  = 1u;
+typedef struct {
+    char name[32];
+    char exec_path[VFS_PATH_MAX];
+    bool used;
+} extra_app_t;
 
-/* Состояние перетаскивания и ввода мыши */
-static wm_window_t *drag_window     = NULL;
-static int32_t      drag_offset_x   = 0;
-static int32_t      drag_offset_y   = 0;
-static wm_window_t *active_mouse_win = NULL;
+static wm_window_t windows[WM_MAX_WINDOWS];
+static uint32_t    z_order[WM_MAX_WINDOWS];
+static uint32_t    win_count = 0u;
+static uint32_t    next_win_id = 1u;
+static uint32_t    focused_id = 0u;
 
-static bool         prev_left_btn   = false;
-static bool         prev_right_btn  = false;
-static bool         prev_mid_btn    = false;
-static int32_t      prev_mouse_x    = -1;
-static int32_t      prev_mouse_y    = -1;
+static bool        start_open = false;
+static char        start_search[32];
+static bool        action_open = false;
+static bool        ctx_menu_open = false;
+static int32_t     ctx_menu_x = 0, ctx_menu_y = 0;
+static bool        alt_tab_open = false;
+static uint32_t    alt_tab_idx = 0u;
 
-/* Меню "Horizon" (Пуск) и выбор иконки на рабочем столе */
-static bool         start_menu_open   = false;
-static int32_t      selected_shortcut = -1;
-static uint32_t     last_icon_click_ms = 0u;
-static int32_t      last_icon_idx     = -1;
+static uint32_t    drag_win_id = 0u;
+static int32_t     drag_off_x = 0, drag_off_y = 0;
+static uint32_t    resize_win_id = 0u;
+static int32_t     resize_start_w = 0, resize_start_h = 0;
+static int32_t     resize_start_mx = 0, resize_start_my = 0;
 
-/* Кэш времени RTC (обновляется раз в 250 мс) */
-static rtc_time_t   cached_rtc;
-static uint32_t     last_rtc_poll_ms = 0u;
+static int32_t     sel_desktop_icon = -1;
+static uint32_t    last_click_ms = 0u;
+static int32_t     last_click_icon = -1;
 
-static void launch_notepad_empty(void)
-{
-    app_notepad_launch(NULL);
-}
+static notif_item_t notifs[MAX_NOTIFS];
+static uint32_t     notif_count = 0u;
+static uint32_t     toast_until_ms = 0u;
 
-static const desktop_shortcut_t shortcuts[5] = {
-    { "Terminal",   RGB(40, 175, 130),  app_terminal_launch },
-    { "Explorer",   RGB(240, 172, 54),  app_explorer_launch },
-    { "HorizonPad", RGB(86, 156, 250),  launch_notepad_empty },
-    { "Calculator", RGB(178, 108, 245), app_calc_launch },
-    { "SysMonitor", RGB(236, 88, 108),  app_sysmon_launch }
+static extra_app_t  extra_apps[6];
+static bool         need_recomposite = true;
+static uint32_t     shot_counter = 1u;
+
+static mouse_state_t prev_ms;
+static uint32_t      last_minute = 99u;
+static uint32_t      last_anim_ms = 0u;
+
+static void launch_browser(void)   { app_browser_launch(NULL); }
+static void launch_store(void)     { app_store_launch(); }
+static void launch_explorer(void)  { app_explorer_launch(); }
+static void launch_terminal(void)  { app_terminal_launch(); }
+static void launch_settings(void)  { app_settings_launch(); }
+static void launch_taskmgr(void)   { app_taskmgr_launch(); }
+static void launch_notepad(void)   { app_notepad_launch(NULL); }
+static void launch_paint(void)     { app_paint_launch(); }
+static void launch_calc(void)      { app_calc_launch(); }
+static void launch_mine(void)      { app_minesweeper_launch(); }
+static void launch_media(void)     { app_media_launch(); }
+
+static const dock_app_t all_apps[11] = {
+    { "Браузер",      RGB(48, 152, 255),  1u, launch_browser },
+    { "Store",        RGB(44, 198, 168),  2u, launch_store },
+    { "Проводник",    RGB(246, 178, 52),  3u, launch_explorer },
+    { "Терминал",     RGB(56, 68, 92),    4u, launch_terminal },
+    { "Параметры",    RGB(112, 134, 168), 5u, launch_settings },
+    { "Диспетчер",    RGB(72, 188, 128),  6u, launch_taskmgr },
+    { "Horizon Pad",  RGB(88, 146, 248),  7u, launch_notepad },
+    { "Paint",        RGB(234, 96, 152),  8u, launch_paint },
+    { "Калькулятор",  RGB(76, 168, 224),  9u, launch_calc },
+    { "Сапёр",        RGB(224, 92, 84),  10u, launch_mine },
+    { "Медиаплеер",   RGB(172, 102, 246), 11u, launch_media }
 };
 
-/* Прямоугольники иконок рабочего стола */
-static void get_shortcut_rect(int32_t idx, int32_t *rx, int32_t *ry, int32_t *rw, int32_t *rh)
+static int32_t ease_out_cubic_fp(uint32_t t_ms, uint32_t dur_ms)
 {
-    *rx = 22;
-    *ry = 22 + idx * 96;
-    *rw = 88;
-    *rh = 82;
+    int32_t inv, cu;
+    if (dur_ms == 0u || t_ms >= dur_ms) return 256;
+    inv = 256 - (int32_t)((t_ms * 256u) / dur_ms);
+    cu = (inv * inv * inv) >> 16;
+    return 256 - cu;
 }
 
-static bool pt_in_rect(int32_t px, int32_t py, int32_t x, int32_t y, int32_t w, int32_t h)
+static wm_window_t *find_win_by_id(uint32_t id)
 {
-    return (px >= x && px < x + w && py >= y && py < y + h);
+    uint32_t i;
+    if (id == 0u) return NULL;
+    for (i = 0u; i < WM_MAX_WINDOWS; i++) {
+        if (windows[i].id == id) return &windows[i];
+    }
+    return NULL;
 }
 
-void wm_init(void)
+static uint8_t badge_for_color(uint32_t accent)
 {
-    memset(windows, 0, sizeof(windows));
-    window_count = 0u;
-    drag_window = NULL;
-    active_mouse_win = NULL;
-    start_menu_open = false;
-    rtc_read(&cached_rtc);
-    last_rtc_poll_ms = timer_get_uptime_ms();
+    uint32_t i;
+    for (i = 0u; i < 11u; i++) {
+        if (all_apps[i].accent == accent) return all_apps[i].badge;
+    }
+    return 7u;
+}
+
+void wm_invalidate_all(void)
+{
+    need_recomposite = true;
+    gfx_mark_all_dirty();
+}
+
+void wm_invalidate_window(const wm_window_t *win)
+{
+    if (win != NULL) {
+        gfx_mark_dirty(win->x - 10, win->y - 10, win->w + 20, win->h + 20);
+        need_recomposite = true;
+    }
+}
+
+void wm_notify(const char *title, const char *message)
+{
+    uint32_t i;
+    if (notif_count >= MAX_NOTIFS) {
+        for (i = 1u; i < MAX_NOTIFS; i++) notifs[i - 1u] = notifs[i];
+        notif_count = MAX_NOTIFS - 1u;
+    }
+    strncpy(notifs[notif_count].title, title ? title : "HorizonOS", 47u);
+    notifs[notif_count].title[47] = '\0';
+    strncpy(notifs[notif_count].body, message ? message : "", 79u);
+    notifs[notif_count].body[79] = '\0';
+    notifs[notif_count].time_ms = timer_get_uptime_ms();
+    notif_count++;
+    toast_until_ms = timer_get_uptime_ms() + 3600u;
+    audio_play_sfx(AUDIO_SND_NOTIFY);
+    wm_invalidate_all();
+}
+
+void wm_register_installed_app(const char *name, const char *exec_path)
+{
+    uint32_t i;
+    if (name == NULL || exec_path == NULL) return;
+    for (i = 0u; i < 6u; i++) {
+        if (!extra_apps[i].used || strcmp(extra_apps[i].exec_path, exec_path) == 0) {
+            extra_apps[i].used = true;
+            strncpy(extra_apps[i].name, name, 31u);
+            extra_apps[i].name[31] = '\0';
+            strncpy(extra_apps[i].exec_path, exec_path, VFS_PATH_MAX - 1u);
+            extra_apps[i].exec_path[VFS_PATH_MAX - 1u] = '\0';
+            return;
+        }
+    }
 }
 
 wm_window_t *wm_create_window(const char *title, int32_t x, int32_t y,
                               int32_t w, int32_t h, uint32_t accent_color)
 {
-    wm_window_t *win;
+    int32_t slot = -1;
+    uint32_t i;
     int32_t scr_w = (int32_t)gfx_get_width();
     int32_t scr_h = (int32_t)gfx_get_height();
 
-    if (window_count >= WM_MAX_WINDOWS) {
-        return NULL;
+    for (i = 0u; i < WM_MAX_WINDOWS; i++) {
+        if (windows[i].id == 0u) { slot = (int32_t)i; break; }
     }
+    if (slot < 0) return NULL;
 
-    win = (wm_window_t *)kcalloc(1u, sizeof(wm_window_t));
-    if (win == NULL) {
-        return NULL;
-    }
+    if (w < 220) w = 220;
+    if (h < 160) h = 160;
+    if (x < 0) x = (scr_w - w) / 2 + (int32_t)((win_count * 16u) % 80u);
+    if (y < 0) y = (scr_h - TASKBAR_H - 24 - h) / 2 + (int32_t)((win_count * 14u) % 60u);
+    if (y < 8) y = 8;
 
-    if (w < 180) w = 180;
-    if (h < 120) h = 120;
-    if (w > scr_w - 20) w = scr_w - 20;
-    if (h > scr_h - WM_TASKBAR_HEIGHT - 16) h = scr_h - WM_TASKBAR_HEIGHT - 16;
+    memset(&windows[slot], 0, sizeof(wm_window_t));
+    windows[slot].id                 = next_win_id++;
+    windows[slot].x                  = x;
+    windows[slot].y                  = y;
+    windows[slot].w                  = w;
+    windows[slot].h                  = h;
+    windows[slot].can_maximize       = true;
+    windows[slot].accent_color       = accent_color ? accent_color : gfx_palette()->accent;
+    windows[slot].open_anim_start_ms = timer_get_uptime_ms();
+    strncpy(windows[slot].title, title ? title : "Window", WM_TITLE_MAX - 1u);
 
-    if (x < 0) x = (scr_w - w) / 2;
-    if (y < 0) y = (scr_h - WM_TASKBAR_HEIGHT - h) / 2;
-    if (x + w > scr_w) x = scr_w - w;
-    if (y + h > scr_h - WM_TASKBAR_HEIGHT) y = scr_h - WM_TASKBAR_HEIGHT - h;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-
-    win->id           = next_win_id++;
-    strncpy(win->title, (title != NULL) ? title : "Horizon Window", WM_TITLE_MAX - 1u);
-    win->title[WM_TITLE_MAX - 1u] = '\0';
-    win->x            = x;
-    win->y            = y;
-    win->w            = w;
-    win->h            = h;
-    win->can_maximize = true;
-    win->accent_color = (accent_color != 0u) ? accent_color : COLOR_BLUE;
-
-    windows[window_count++] = win;
-    start_menu_open = false;
-    return win;
+    z_order[win_count++] = windows[slot].id;
+    wm_focus_window(&windows[slot]);
+    start_open = false;
+    action_open = false;
+    ctx_menu_open = false;
+    wm_invalidate_all();
+    return &windows[slot];
 }
 
-static int32_t wm_find_index(const wm_window_t *win)
+void wm_set_title(wm_window_t *win, const char *title)
 {
-    uint32_t i;
-    for (i = 0u; i < window_count; i++) {
-        if (windows[i] == win) {
-            return (int32_t)i;
-        }
+    if (win != NULL && title != NULL) {
+        strncpy(win->title, title, WM_TITLE_MAX - 1u);
+        win->title[WM_TITLE_MAX - 1u] = '\0';
+        wm_invalidate_window(win);
     }
-    return -1;
+}
+
+void wm_get_client_rect(const wm_window_t *win, int32_t *out_x, int32_t *out_y,
+                        int32_t *out_w, int32_t *out_h)
+{
+    if (win == NULL) return;
+    if (out_x) *out_x = win->x + WM_BORDER_SIZE;
+    if (out_y) *out_y = win->y + TITLEBAR_H;
+    if (out_w) *out_w = win->w - WM_BORDER_SIZE * 2;
+    if (out_h) *out_h = win->h - TITLEBAR_H - WM_BORDER_SIZE;
+}
+
+bool wm_is_focused(const wm_window_t *win)
+{
+    return (win != NULL && win->id != 0u && win->id == focused_id);
 }
 
 void wm_focus_window(wm_window_t *win)
 {
-    int32_t idx = wm_find_index(win);
+    int32_t pos = -1;
     uint32_t i;
+    if (win == NULL || win->id == 0u) return;
 
-    if (idx < 0) {
-        return;
-    }
     win->minimized = false;
-    if ((uint32_t)idx == window_count - 1u) {
-        return;
-    }
+    focused_id = win->id;
 
-    for (i = (uint32_t)idx; i + 1u < window_count; i++) {
-        windows[i] = windows[i + 1u];
+    for (i = 0u; i < win_count; i++) {
+        if (z_order[i] == win->id) { pos = (int32_t)i; break; }
     }
-    windows[window_count - 1u] = win;
+    if (pos >= 0) {
+        for (i = (uint32_t)pos; i + 1u < win_count; i++) z_order[i] = z_order[i + 1u];
+        z_order[win_count - 1u] = win->id;
+    }
+    wm_invalidate_all();
 }
 
 void wm_minimize_window(wm_window_t *win)
 {
-    if (win != NULL) {
-        win->minimized = true;
-        if (drag_window == win) {
-            drag_window = NULL;
+    int32_t i;
+    if (win == NULL || win->id == 0u) return;
+    win->minimized = true;
+    if (focused_id == win->id) {
+        focused_id = 0u;
+        for (i = (int32_t)win_count - 1; i >= 0; i--) {
+            wm_window_t *w = find_win_by_id(z_order[i]);
+            if (w != NULL && !w->minimized) {
+                focused_id = w->id;
+                break;
+            }
         }
     }
+    wm_invalidate_all();
 }
 
 void wm_toggle_maximize_window(wm_window_t *win)
 {
     int32_t scr_w = (int32_t)gfx_get_width();
     int32_t scr_h = (int32_t)gfx_get_height();
-
-    if (win == NULL || !win->can_maximize) {
-        return;
-    }
-
+    if (win == NULL || win->id == 0u || !win->can_maximize) return;
     if (!win->maximized) {
         win->saved_x = win->x;
         win->saved_y = win->y;
         win->saved_w = win->w;
         win->saved_h = win->h;
-        win->x = 0;
-        win->y = 0;
-        win->w = scr_w;
-        win->h = scr_h - WM_TASKBAR_HEIGHT;
+        win->x = 6;
+        win->y = 6;
+        win->w = scr_w - 12;
+        win->h = scr_h - TASKBAR_H - TASKBAR_PAD_B - 14;
         win->maximized = true;
     } else {
         win->x = win->saved_x;
@@ -205,684 +299,783 @@ void wm_toggle_maximize_window(wm_window_t *win)
         win->h = win->saved_h;
         win->maximized = false;
     }
+    wm_invalidate_all();
 }
 
 void wm_close_window(wm_window_t *win)
 {
-    int32_t idx = wm_find_index(win);
-    uint32_t i;
+    int32_t pos = -1;
+    uint32_t i, old_id;
+    int32_t j;
+    if (win == NULL || win->id == 0u) return;
 
-    if (idx < 0) {
-        return;
+    old_id = win->id;
+    if (win->on_close != NULL) win->on_close(win);
+    win->id = 0u;
+
+    for (i = 0u; i < win_count; i++) {
+        if (z_order[i] == old_id) { pos = (int32_t)i; break; }
     }
-
-    if (drag_window == win) drag_window = NULL;
-    if (active_mouse_win == win) active_mouse_win = NULL;
-
-    if (win->on_close != NULL) {
-        win->on_close(win);
+    if (pos >= 0) {
+        for (i = (uint32_t)pos; i + 1u < win_count; i++) z_order[i] = z_order[i + 1u];
+        win_count--;
     }
-
-    for (i = (uint32_t)idx; i + 1u < window_count; i++) {
-        windows[i] = windows[i + 1u];
-    }
-    window_count--;
-    windows[window_count] = NULL;
-
-    kfree(win);
-}
-
-void wm_set_title(wm_window_t *win, const char *title)
-{
-    if (win != NULL && title != NULL) {
-        strncpy(win->title, title, WM_TITLE_MAX - 1u);
-        win->title[WM_TITLE_MAX - 1u] = '\0';
-    }
-}
-
-void wm_get_client_rect(const wm_window_t *win,
-                        int32_t *out_x, int32_t *out_y,
-                        int32_t *out_w, int32_t *out_h)
-{
-    if (win == NULL) return;
-    if (out_x) *out_x = win->x + WM_BORDER_SIZE;
-    if (out_y) *out_y = win->y + WM_TITLEBAR_HEIGHT;
-    if (out_w) *out_w = win->w - WM_BORDER_SIZE * 2;
-    if (out_h) *out_h = win->h - WM_TITLEBAR_HEIGHT - WM_BORDER_SIZE;
-}
-
-static wm_window_t *wm_top_visible_window(void)
-{
-    int32_t i;
-    for (i = (int32_t)window_count - 1; i >= 0; i--) {
-        if (!windows[i]->minimized) {
-            return windows[i];
+    if (focused_id == old_id) {
+        focused_id = 0u;
+        for (j = (int32_t)win_count - 1; j >= 0; j--) {
+            wm_window_t *w = find_win_by_id(z_order[j]);
+            if (w != NULL && !w->minimized) {
+                focused_id = w->id;
+                break;
+            }
         }
     }
-    return NULL;
+    audio_play_sfx(AUDIO_SND_CLICK);
+    wm_invalidate_all();
 }
 
-bool wm_is_focused(const wm_window_t *win)
+void wm_close_window_by_id(uint32_t id)
 {
-    return (win != NULL && win == wm_top_visible_window());
+    wm_close_window(find_win_by_id(id));
 }
 
-/* Отрисовка мини-пиктограммы для ярлыков рабочего стола и меню Пуск */
-static void draw_app_icon(int32_t x, int32_t y, int32_t size, int32_t app_idx, uint32_t accent)
+uint32_t wm_get_window_count(void) { return win_count; }
+const wm_window_t *wm_get_window_by_index(uint32_t idx)
 {
-    gfx_fill_rounded_rect(x, y, size, size, 8, accent);
-    gfx_draw_rounded_rect(x, y, size, size, 8, ARGB(90, 255, 255, 255));
+    return (idx < win_count) ? find_win_by_id(z_order[idx]) : NULL;
+}
 
-    switch (app_idx) {
-        case 0: /* Terminal: >_ */
-            gfx_fill_rect(x + 6, y + 8, size - 12, size - 16, RGB(14, 22, 32));
-            gfx_draw_string(x + 9, y + (size - 16) / 2, ">_", RGB(90, 255, 165), 0u);
+static void draw_app_badge(int32_t x, int32_t y, int32_t sz, uint8_t badge, uint32_t accent)
+{
+    gfx_fill_rounded_rect_aa(x, y, sz, sz, 7, accent);
+    switch (badge) {
+        case 1:
+            gfx_draw_circle(x + sz / 2, y + sz / 2, sz / 3, COLOR_WHITE);
+            gfx_draw_aa_line(x + sz / 4, y + sz / 2, x + 3 * sz / 4, y + sz / 2, COLOR_WHITE);
+            gfx_draw_aa_line(x + sz / 2, y + sz / 4, x + sz / 2, y + 3 * sz / 4, COLOR_WHITE);
             break;
-        case 1: /* Explorer: папка */
-            gfx_fill_rect(x + 8, y + 10, 14, 5, RGB(255, 235, 150));
-            gfx_fill_rounded_rect(x + 7, y + 13, size - 14, size - 21, 3, RGB(255, 220, 110));
+        case 2:
+            gfx_fill_rounded_rect_aa(x + 7, y + 10, sz - 14, sz - 15, 3, COLOR_WHITE);
+            gfx_fill_rect(x + sz / 2 - 4, y + 6, 8, 4, COLOR_WHITE);
             break;
-        case 2: /* Horizon Pad: лист с текстом */
-            gfx_fill_rect(x + 9, y + 7, size - 18, size - 14, COLOR_WHITE);
-            gfx_fill_rect(x + 12, y + 12, size - 24, 2, RGB(70, 120, 220));
-            gfx_fill_rect(x + 12, y + 17, size - 24, 2, RGB(140, 155, 180));
-            gfx_fill_rect(x + 12, y + 22, size - 28, 2, RGB(140, 155, 180));
+        case 3:
+            gfx_fill_rounded_rect_aa(x + 5, y + 8, sz / 2 - 2, 5, 2, COLOR_WHITE);
+            gfx_fill_rounded_rect_aa(x + 5, y + 11, sz - 10, sz - 17, 3, RGB(255, 232, 168));
             break;
-        case 3: /* Calculator: экран + сетка кнопок */
-            gfx_fill_rect(x + 9, y + 8, size - 18, 8, RGB(215, 245, 225));
-            gfx_fill_rect(x + 9, y + 19, 7, 6, COLOR_WHITE);
-            gfx_fill_rect(x + 19, y + 19, 7, 6, COLOR_WHITE);
-            gfx_fill_rect(x + 9, y + 28, 7, 6, COLOR_WHITE);
-            gfx_fill_rect(x + 19, y + 28, 7, 6, RGB(255, 196, 80));
+        case 4:
+            gfx_draw_string(x + 5, y + (sz - FONT_HEIGHT) / 2, ">_", COLOR_WHITE, 0u);
             break;
-        case 4: /* System Monitor: пульс-график */
-            gfx_fill_rect(x + 7, y + 9, size - 14, size - 18, RGB(22, 24, 38));
-            gfx_draw_line(x + 9, y + size / 2 + 3, x + 15, y + size / 2 - 6, RGB(100, 245, 160));
-            gfx_draw_line(x + 15, y + size / 2 - 6, x + 20, y + size / 2 + 6, RGB(100, 245, 160));
-            gfx_draw_line(x + 20, y + size / 2 + 6, x + size - 9, y + size / 2 - 2, RGB(100, 245, 160));
+        case 5:
+            gfx_draw_circle(x + sz / 2, y + sz / 2, sz / 4, COLOR_WHITE);
+            gfx_fill_circle_aa(x + sz / 2, y + sz / 2, sz / 8, COLOR_WHITE);
             break;
-        default:
+        case 6:
+            gfx_draw_aa_line(x + 5, y + sz / 2, x + sz / 3, y + sz / 2, COLOR_WHITE);
+            gfx_draw_aa_line(x + sz / 3, y + sz / 2, x + sz / 2, y + 7, COLOR_WHITE);
+            gfx_draw_aa_line(x + sz / 2, y + 7, x + 2 * sz / 3, y + sz - 7, COLOR_WHITE);
+            gfx_draw_aa_line(x + 2 * sz / 3, y + sz - 7, x + sz - 5, y + sz / 2, COLOR_WHITE);
             break;
+        default: {
+            char ch[2] = { (char)('A' + (badge % 26u)), '\0' };
+            gfx_draw_string(x + (sz - FONT_WIDTH) / 2, y + (sz - FONT_HEIGHT) / 2, ch, COLOR_WHITE, 0u);
+            break;
+        }
     }
 }
 
-static void draw_desktop_background(void)
+static void draw_desktop_icons(int32_t mx, int32_t my)
 {
-    int32_t w = (int32_t)gfx_get_width();
-    int32_t h = (int32_t)gfx_get_height();
-    int32_t i;
+    int32_t scr_h = (int32_t)gfx_get_height();
+    int32_t col = 0, row = 0, i;
+    int32_t max_rows = (scr_h - TASKBAR_H - 48) / 86;
+    if (max_rows < 1) max_rows = 1;
 
-    /* Двухступенчатый северный градиент Aurora */
-    gfx_fill_gradient_v(0, 0, w, h / 2, WM_COL_BG_TOP, WM_COL_BG_MID);
-    gfx_fill_gradient_v(0, h / 2, w, h - h / 2, WM_COL_BG_MID, WM_COL_BG_BOT);
+    for (i = 0; i < 8; i++) {
+        const dock_app_t *app = &all_apps[i];
+        int32_t ix = 18 + col * 98;
+        int32_t iy = 18 + row * 86;
+        bool hover = (mx >= ix && mx < ix + 86 && my >= iy && my < iy + 78);
+        int32_t lbl_w = gfx_measure_string(app->label);
 
-    /* Полупрозрачное северное сияние и декоративный логотип справа */
-    gfx_fill_rounded_rect_alpha(w - 340, 48, 300, 120, 16, ARGB(36, 48, 220, 210));
-    gfx_fill_rounded_rect_alpha(w - 290, 96, 260, 110, 16, ARGB(28, 120, 140, 255));
-
-    gfx_draw_string(w - 280, 68, "HorizonOS v1.0", ARGB(210, 225, 240, 255), 0u);
-    gfx_draw_string(w - 280, 88, "\"Aurora\" x86 Kernel", ARGB(160, 140, 220, 255), 0u);
-    gfx_draw_string(w - 280, 112, "32-bit Protected Mode", ARGB(140, 180, 210, 240), 0u);
-
-    /* Иконки на рабочем столе */
-    for (i = 0; i < 5; i++) {
-        int32_t rx, ry, rw, rh;
-        int32_t lbl_w;
-        get_shortcut_rect(i, &rx, &ry, &rw, &rh);
-        if (ry + rh > h - WM_TASKBAR_HEIGHT - 4) continue;
-
-        if (selected_shortcut == i) {
-            gfx_fill_rounded_rect_alpha(rx, ry, rw, rh, 8, ARGB(90, 80, 150, 255));
-            gfx_draw_rounded_rect(rx, ry, rw, rh, 8, ARGB(190, 140, 195, 255));
+        if (i == sel_desktop_icon) {
+            gfx_fill_rounded_rect_aa(ix, iy, 86, 78, 8, ARGB(95, 72, 152, 255));
+            gfx_draw_rounded_rect_aa(ix, iy, 86, 78, 8, ARGB(170, 140, 200, 255));
+        } else if (hover) {
+            gfx_fill_rounded_rect_aa(ix, iy, 86, 78, 8, ARGB(48, 255, 255, 255));
         }
 
-        draw_app_icon(rx + (rw - 42) / 2, ry + 8, 42, i, shortcuts[i].color);
+        draw_app_badge(ix + 23, iy + 8, 40, app->badge, app->accent);
+        gfx_draw_string(ix + 43 - lbl_w / 2 + 1, iy + 54 + 1, app->label, ARGB(150, 0, 0, 0), 0u);
+        gfx_draw_string(ix + 43 - lbl_w / 2, iy + 54, app->label, COLOR_WHITE, 0u);
 
-        lbl_w = gfx_measure_string(shortcuts[i].label);
-        gfx_draw_string(rx + (rw - lbl_w) / 2 + 1, ry + 57,
-                        shortcuts[i].label, ARGB(180, 0, 0, 0), 0u);
-        gfx_draw_string(rx + (rw - lbl_w) / 2, ry + 56,
-                        shortcuts[i].label, COLOR_WHITE, 0u);
+        row++;
+        if (row >= max_rows) { row = 0; col++; }
     }
 }
 
-static void draw_window(wm_window_t *win, bool focused)
+static void draw_window(wm_window_t *win, bool is_focused, int32_t mx, int32_t my)
 {
-    int32_t cx, cy, cw, ch;
-    int32_t btn_y = win->y + 5;
-    int32_t btn_close_x = win->x + win->w - 24;
-    int32_t btn_max_x   = win->x + win->w - 48;
-    int32_t btn_min_x   = win->x + win->w - 72;
-    uint32_t border_col = focused ? WM_COL_WIN_BORDER_HI : WM_COL_WIN_BORDER;
+    const gfx_palette_t *pal = gfx_palette();
+    uint32_t now = timer_get_uptime_ms();
+    int32_t anim = gfx_get_high_perf() ? 256 : ease_out_cubic_fp(now - win->open_anim_start_ms, 180u);
+    int32_t wx = win->x;
+    int32_t wy = win->y + ((256 - anim) * 14) / 256;
+    int32_t ww = win->w;
+    int32_t wh = win->h;
+    int32_t cx = wx + WM_BORDER_SIZE, cy = wy + TITLEBAR_H;
+    int32_t cw = ww - WM_BORDER_SIZE * 2, ch = wh - TITLEBAR_H - WM_BORDER_SIZE;
 
-    if (win->minimized) {
-        return;
-    }
+    gfx_draw_shadow(wx, wy, ww, wh, 10, is_focused ? 8 : 5);
+    gfx_fill_rounded_rect_aa(wx, wy, ww, wh, 10, pal->win_bg);
 
-    /* Тень окна */
-    if (!win->maximized) {
-        gfx_fill_rect_alpha(win->x + 5, win->y + 6, win->w, win->h, ARGB(95, 0, 0, 0));
-    }
-
-    /* Фон и рамка окна */
-    gfx_fill_rect(win->x, win->y, win->w, win->h, WM_COL_WIN_BG);
-    gfx_draw_rect(win->x, win->y, win->w, win->h, border_col);
-
-    /* Заголовок с градиентом */
-    if (focused) {
-        gfx_fill_gradient_h(win->x + 1, win->y + 1, win->w - 2,
-                            WM_TITLEBAR_HEIGHT - 1,
-                            WM_COL_TITLE_ACT_L, WM_COL_TITLE_ACT_R);
+    if (is_focused) {
+        gfx_fill_acrylic(wx + 1, wy + 1, ww - 2, TITLEBAR_H - 1, 9,
+                         pal->mode == THEME_DARK ? ARGB(220, 32, 40, 58) : ARGB(220, 232, 239, 250));
     } else {
-        gfx_fill_rect(win->x + 1, win->y + 1, win->w - 2,
-                      WM_TITLEBAR_HEIGHT - 1, WM_COL_TITLE_INACT);
+        gfx_fill_rounded_rect_aa(wx + 1, wy + 1, ww - 2, TITLEBAR_H - 1, 9, pal->title_bg);
     }
 
-    /* Цветной индикатор-акцент слева и заголовок */
-    gfx_fill_rect(win->x + 8, win->y + 7, 5, 14, win->accent_color);
-    gfx_set_clip(win->x + 18, win->y + 4, win->w - 100, WM_TITLEBAR_HEIGHT - 6);
-    gfx_draw_string(win->x + 18, win->y + 6, win->title,
-                    focused ? COLOR_WHITE : COLOR_GRAY, 0u);
-    gfx_reset_clip();
+    draw_app_badge(wx + 10, wy + 5, 22, badge_for_color(win->accent_color), win->accent_color);
+    gfx_draw_string(wx + 40, wy + 7, win->title, pal->text_primary, 0u);
 
-    /* Кнопки управления [_], [□], [X] */
-    gfx_fill_rounded_rect(btn_min_x, btn_y, 20, 18, 3, RGB(54, 68, 96));
-    gfx_draw_string(btn_min_x + 6, btn_y + 1, "_", COLOR_WHITE, 0u);
+    {
+        int32_t bx_close = wx + ww - 36;
+        int32_t bx_max   = wx + ww - 68;
+        int32_t bx_min   = wx + ww - 100;
+        bool h_close = (mx >= bx_close && mx < bx_close + 28 && my >= wy + 4 && my < wy + 28);
+        bool h_max   = (mx >= bx_max   && mx < bx_max + 28   && my >= wy + 4 && my < wy + 28);
+        bool h_min   = (mx >= bx_min   && mx < bx_min + 28   && my >= wy + 4 && my < wy + 28);
 
-    gfx_fill_rounded_rect(btn_max_x, btn_y, 20, 18, 3, RGB(54, 68, 96));
-    gfx_draw_glyph(btn_max_x + 6, btn_y + 1, 0xFDu, COLOR_WHITE, 0u);
+        if (h_min) gfx_fill_rounded_rect_aa(bx_min, wy + 4, 28, 24, 6, pal->control_hover);
+        gfx_fill_rect(bx_min + 9, wy + 17, 10, 2, pal->text_primary);
 
-    gfx_fill_rounded_rect(btn_close_x, btn_y, 20, 18, 3, RGB(205, 64, 76));
-    gfx_draw_string(btn_close_x + 6, btn_y + 1, "X", COLOR_WHITE, 0u);
+        if (h_max) gfx_fill_rounded_rect_aa(bx_max, wy + 4, 28, 24, 6, pal->control_hover);
+        gfx_draw_rect(bx_max + 9, wy + 10, 10, 10, pal->text_primary);
 
-    /* Клиентская область приложения с отсечением по границам окна */
-    wm_get_client_rect(win, &cx, &cy, &cw, &ch);
-    if (cw > 0 && ch > 0 && win->on_paint != NULL) {
+        gfx_fill_rounded_rect_aa(bx_close, wy + 4, 28, 24, 6,
+                                 h_close ? RGB(226, 62, 74) : pal->control_bg);
+        gfx_draw_aa_line(bx_close + 9, wy + 11, bx_close + 19, wy + 21,
+                         h_close ? COLOR_WHITE : pal->text_primary);
+        gfx_draw_aa_line(bx_close + 19, wy + 11, bx_close + 9, wy + 21,
+                         h_close ? COLOR_WHITE : pal->text_primary);
+    }
+
+    gfx_draw_rounded_rect_aa(wx, wy, ww, wh, 10, is_focused ? win->accent_color : pal->win_border);
+
+    if (cw > 4 && ch > 4 && win->on_paint != NULL) {
         gfx_set_clip(cx, cy, cw, ch);
         win->on_paint(win, cx, cy, cw, ch);
         gfx_reset_clip();
     }
-}
 
-static void get_start_menu_rect(int32_t *mx, int32_t *my, int32_t *mw, int32_t *mh)
-{
-    int32_t h = (int32_t)gfx_get_height();
-    *mw = 236;
-    *mh = 304;
-    *mx = 8;
-    *my = h - WM_TASKBAR_HEIGHT - *mh - 6;
-}
-
-static void draw_start_menu(void)
-{
-    int32_t mx, my, mw, mh;
-    int32_t i;
-
-    if (!start_menu_open) return;
-
-    get_start_menu_rect(&mx, &my, &mw, &mh);
-
-    gfx_fill_rect_alpha(mx + 4, my + 4, mw, mh, ARGB(110, 0, 0, 0));
-    gfx_fill_rounded_rect_alpha(mx, my, mw, mh, 8, ARGB(238, 20, 27, 44));
-    gfx_draw_rounded_rect(mx, my, mw, mh, 8, RGB(88, 146, 238));
-
-    /* Шапка меню */
-    gfx_fill_gradient_h(mx + 2, my + 2, mw - 4, 34,
-                        RGB(32, 76, 152), RGB(36, 128, 168));
-    gfx_draw_string(mx + 14, my + 11, "HorizonOS Aurora", COLOR_WHITE, 0u);
-
-    /* 5 приложений */
-    for (i = 0; i < 5; i++) {
-        int32_t iy = my + 44 + i * 36;
-        if (pt_in_rect(mouse_get_x(), mouse_get_y(), mx + 8, iy, mw - 16, 32)) {
-            gfx_fill_rounded_rect(mx + 8, iy, mw - 16, 32, 5, RGB(46, 72, 120));
-        }
-        draw_app_icon(mx + 14, iy + 3, 26, i, shortcuts[i].color);
-        gfx_draw_string(mx + 48, iy + 8, shortcuts[i].label, COLOR_WHITE, 0u);
-    }
-
-    gfx_fill_rect(mx + 12, my + 228, mw - 24, 1, RGB(60, 74, 102));
-
-    /* Перезагрузка и Выключение */
-    {
-        int32_t ry = my + 236;
-        int32_t sy = my + 268;
-        if (pt_in_rect(mouse_get_x(), mouse_get_y(), mx + 8, ry, mw - 16, 28)) {
-            gfx_fill_rounded_rect(mx + 8, ry, mw - 16, 28, 5, RGB(70, 86, 120));
-        }
-        gfx_draw_string(mx + 18, ry + 6, "[R] Перезагрузка", RGB(255, 214, 110), 0u);
-
-        if (pt_in_rect(mouse_get_x(), mouse_get_y(), mx + 8, sy, mw - 16, 28)) {
-            gfx_fill_rounded_rect(mx + 8, sy, mw - 16, 28, 5, RGB(145, 45, 58));
-        }
-        gfx_draw_string(mx + 18, sy + 6, "[P] Выключение", RGB(255, 165, 165), 0u);
+    if (!win->maximized) {
+        gfx_draw_aa_line(wx + ww - 11, wy + wh - 4, wx + ww - 4, wy + wh - 11, pal->text_secondary);
+        gfx_draw_aa_line(wx + ww - 7,  wy + wh - 4, wx + ww - 4, wy + wh - 7,  pal->text_secondary);
     }
 }
 
-static void draw_taskbar(void)
-{
-    int32_t w = (int32_t)gfx_get_width();
-    int32_t h = (int32_t)gfx_get_height();
-    int32_t ty = h - WM_TASKBAR_HEIGHT;
-    int32_t task_x = 122;
-    int32_t right_zone_x = w - 196;
-    uint32_t i;
-    char time_buf[16];
-    const char *layout_str;
-
-    /* Полупрозрачная стеклянная панель задач */
-    gfx_fill_rect_alpha(0, ty, w, WM_TASKBAR_HEIGHT, ARGB(220, 14, 20, 34));
-    gfx_fill_rect(0, ty, w, 1, RGB(78, 122, 195));
-
-    /* Кнопка "Horizon" (Пуск) */
-    gfx_fill_rounded_rect(6, ty + 5, 108, 28, 6,
-                          start_menu_open ? RGB(58, 132, 245) : RGB(36, 86, 178));
-    gfx_draw_rounded_rect(6, ty + 5, 108, 28, 6, RGB(115, 175, 255));
-    gfx_draw_glyph(14, ty + 11, 0x0Fu, RGB(140, 245, 255), 0u);
-    gfx_draw_string(28, ty + 11, "Horizon", COLOR_WHITE, 0u);
-
-    /* Список открытых окон */
-    if (window_count > 0u) {
-        int32_t avail_w = right_zone_x - task_x - 8;
-        int32_t btn_w = avail_w / (int32_t)window_count;
-        wm_window_t *focused = wm_top_visible_window();
-
-        if (btn_w > 165) btn_w = 165;
-        if (btn_w < 64)  btn_w = 64;
-
-        for (i = 0u; i < window_count; i++) {
-            int32_t bx = task_x + (int32_t)i * (btn_w + 4);
-            bool is_act = (windows[i] == focused);
-            uint32_t bg = is_act ? RGB(48, 86, 152)
-                                 : (windows[i]->minimized ? RGB(26, 32, 46)
-                                                          : RGB(35, 44, 66));
-            if (bx + btn_w > right_zone_x) break;
-
-            gfx_fill_rounded_rect(bx, ty + 6, btn_w, 26, 4, bg);
-            gfx_draw_rounded_rect(bx, ty + 6, btn_w, 26, 4,
-                                  is_act ? RGB(102, 168, 255) : RGB(56, 70, 96));
-            gfx_fill_rect(bx + 5, ty + 11, 4, 16, windows[i]->accent_color);
-
-            gfx_set_clip(bx + 13, ty + 10, btn_w - 18, 18);
-            gfx_draw_string(bx + 13, ty + 11, windows[i]->title,
-                            windows[i]->minimized ? COLOR_GRAY : COLOR_WHITE, 0u);
-            gfx_reset_clip();
-        }
-    }
-
-    /* Индикатор раскладки клавиатуры [EN] / [RU] */
-    layout_str = (keyboard_get_layout() == KBD_LAYOUT_RU) ? "RU" : "EN";
-    gfx_fill_rounded_rect(w - 190, ty + 6, 36, 26, 4, RGB(34, 48, 76));
-    gfx_draw_rounded_rect(w - 190, ty + 6, 36, 26, 4, RGB(82, 118, 178));
-    gfx_draw_string(w - 180, ty + 11, layout_str, COLOR_CYAN, 0u);
-
-    /* Живые часы из CMOS RTC */
-    rtc_format_time(&cached_rtc, time_buf, sizeof(time_buf));
-    gfx_fill_rounded_rect(w - 146, ty + 6, 138, 26, 4, RGB(24, 32, 50));
-    gfx_draw_string(w - 138, ty + 11, time_buf, COLOR_WHITE, 0u);
-
-    {
-        char date_short[8];
-        ksnprintf(date_short, sizeof(date_short), "%02u.%02u",
-                  cached_rtc.day, cached_rtc.month);
-        gfx_draw_string(w - 64, ty + 11, date_short, COLOR_GRAY, 0u);
-    }
-}
-
-/* Кастомный пиксельный курсор мыши (12x18 стрелка с обводкой) */
-static void draw_mouse_cursor(int32_t mx, int32_t my)
-{
-    static const char *cursor_shape[18] = {
-        "X...........",
-        "XX..........",
-        "XOX.........",
-        "XOOX........",
-        "XOOOX.......",
-        "XOOOOX......",
-        "XOOOOOX.....",
-        "XOOOOOOX....",
-        "XOOOOOOOX...",
-        "XOOOOOOOOX..",
-        "XOOOOOXXXXX.",
-        "XOOXOOX.....",
-        "XOX.XOOX....",
-        "XX..XOOX....",
-        "X....XOOX...",
-        ".....XOOX...",
-        "......XX....",
-        "............"
-    };
-    int32_t r, c;
-
-    for (r = 0; r < 18; r++) {
-        for (c = 0; c < 12; c++) {
-            char p = cursor_shape[r][c];
-            if (p == 'X') {
-                gfx_put_pixel_alpha(mx + c + 2, my + r + 2, ARGB(90, 0, 0, 0));
-                gfx_put_pixel(mx + c, my + r, RGB(14, 18, 28));
-            } else if (p == 'O') {
-                gfx_put_pixel_alpha(mx + c + 2, my + r + 2, ARGB(90, 0, 0, 0));
-                gfx_put_pixel(mx + c, my + r, COLOR_WHITE);
-            }
-        }
-    }
-}
-
-static wm_window_t *wm_window_at(int32_t px, int32_t py)
-{
-    int32_t i;
-    for (i = (int32_t)window_count - 1; i >= 0; i--) {
-        wm_window_t *win = windows[i];
-        if (!win->minimized && pt_in_rect(px, py, win->x, win->y, win->w, win->h)) {
-            return win;
-        }
-    }
-    return NULL;
-}
-
-static void handle_left_mouse_down(int32_t mx, int32_t my)
-{
-    int32_t w = (int32_t)gfx_get_width();
-    int32_t h = (int32_t)gfx_get_height();
-    int32_t ty = h - WM_TASKBAR_HEIGHT;
-
-    /* 1. Клик по открытому меню "Horizon" */
-    if (start_menu_open) {
-        int32_t sx, sy, sw, sh;
-        int32_t i;
-        get_start_menu_rect(&sx, &sy, &sw, &sh);
-        if (pt_in_rect(mx, my, sx, sy, sw, sh)) {
-            for (i = 0; i < 5; i++) {
-                if (pt_in_rect(mx, my, sx + 8, sy + 44 + i * 36, sw - 16, 32)) {
-                    start_menu_open = false;
-                    shortcuts[i].launch();
-                    return;
-                }
-            }
-            if (pt_in_rect(mx, my, sx + 8, sy + 236, sw - 16, 28)) {
-                start_menu_open = false;
-                system_reboot();
-                return;
-            }
-            if (pt_in_rect(mx, my, sx + 8, sy + 268, sw - 16, 28)) {
-                start_menu_open = false;
-                system_shutdown();
-                return;
-            }
-            return;
-        }
-        /* Клик вне меню — закрываем (кроме кнопки Horizon, обработаем ниже) */
-        if (!pt_in_rect(mx, my, 6, ty + 5, 108, 28)) {
-            start_menu_open = false;
-        }
-    }
-
-    /* 2. Клик по панели задач */
-    if (my >= ty) {
-        if (pt_in_rect(mx, my, 6, ty + 5, 108, 28)) {
-            start_menu_open = !start_menu_open;
-            return;
-        }
-        /* Кнопка раскладки EN / RU */
-        if (pt_in_rect(mx, my, w - 190, ty + 6, 36, 26)) {
-            keyboard_toggle_layout();
-            return;
-        }
-        /* Кнопки окон на панели задач */
-        if (window_count > 0u) {
-            int32_t task_x = 122;
-            int32_t right_zone_x = w - 196;
-            int32_t avail_w = right_zone_x - task_x - 8;
-            int32_t btn_w = avail_w / (int32_t)window_count;
-            uint32_t i;
-            if (btn_w > 165) btn_w = 165;
-            if (btn_w < 64)  btn_w = 64;
-
-            for (i = 0u; i < window_count; i++) {
-                int32_t bx = task_x + (int32_t)i * (btn_w + 4);
-                if (bx + btn_w > right_zone_x) break;
-                if (pt_in_rect(mx, my, bx, ty + 6, btn_w, 26)) {
-                    wm_window_t *target = windows[i];
-                    if (target == wm_top_visible_window() && !target->minimized) {
-                        wm_minimize_window(target);
-                    } else {
-                        wm_focus_window(target);
-                    }
-                    return;
-                }
-            }
-        }
-        return;
-    }
-
-    /* 3. Клик по окну (сверху вниз по Z-order) */
-    {
-        wm_window_t *hit = wm_window_at(mx, my);
-        if (hit != NULL) {
-            int32_t btn_y = hit->y + 5;
-            int32_t btn_close_x = hit->x + hit->w - 24;
-            int32_t btn_max_x   = hit->x + hit->w - 48;
-            int32_t btn_min_x   = hit->x + hit->w - 72;
-
-            wm_focus_window(hit);
-
-            /* Кнопки заголовка */
-            if (my >= hit->y && my < hit->y + WM_TITLEBAR_HEIGHT) {
-                if (pt_in_rect(mx, my, btn_close_x, btn_y, 20, 18)) {
-                    wm_close_window(hit);
-                    return;
-                }
-                if (pt_in_rect(mx, my, btn_max_x, btn_y, 20, 18)) {
-                    wm_toggle_maximize_window(hit);
-                    return;
-                }
-                if (pt_in_rect(mx, my, btn_min_x, btn_y, 20, 18)) {
-                    wm_minimize_window(hit);
-                    return;
-                }
-                /* Начало перетаскивания (Drag-and-Drop) */
-                if (!hit->maximized) {
-                    drag_window   = hit;
-                    drag_offset_x = mx - hit->x;
-                    drag_offset_y = my - hit->y;
-                }
-                return;
-            }
-
-            /* Передаём клик внутрь клиентской области окна */
-            {
-                int32_t cx, cy, cw, ch;
-                wm_get_client_rect(hit, &cx, &cy, &cw, &ch);
-                if (pt_in_rect(mx, my, cx, cy, cw, ch)) {
-                    active_mouse_win = hit;
-                    if (hit->on_mouse_down != NULL) {
-                        hit->on_mouse_down(hit, mx - cx, my - cy, WM_MOUSE_LEFT);
-                    }
-                }
-            }
-            return;
-        }
-    }
-
-    /* 4. Клик по иконкам на рабочем столе (двойной клик открывает приложение) */
-    {
-        int32_t i;
-        uint32_t now_ms = timer_get_uptime_ms();
-        selected_shortcut = -1;
-        for (i = 0; i < 5; i++) {
-            int32_t rx, ry, rw, rh;
-            get_shortcut_rect(i, &rx, &ry, &rw, &rh);
-            if (pt_in_rect(mx, my, rx, ry, rw, rh)) {
-                selected_shortcut = i;
-                if (last_icon_idx == i && (now_ms - last_icon_click_ms) < 480u) {
-                    last_icon_idx = -1;
-                    shortcuts[i].launch();
-                } else {
-                    last_icon_idx = i;
-                    last_icon_click_ms = now_ms;
-                }
-                return;
-            }
-        }
-    }
-}
-
-static void handle_mouse_input(const mouse_state_t *ms)
+static void draw_taskbar(int32_t mx, int32_t my)
 {
     int32_t scr_w = (int32_t)gfx_get_width();
     int32_t scr_h = (int32_t)gfx_get_height();
+    const gfx_palette_t *pal = gfx_palette();
+    uint32_t dock_count = 6u;
+    uint32_t total_slots = dock_count + win_count;
+    int32_t dock_w = (int32_t)(total_slots * 44u + 28u);
+    int32_t dock_x = (scr_w - dock_w) / 2;
+    int32_t bar_y  = scr_h - TASKBAR_H - TASKBAR_PAD_B;
+    uint32_t i;
 
-    /* Перетаскивание окна */
-    if (drag_window != NULL) {
-        if (ms->left_btn) {
-            int32_t nx = ms->x - drag_offset_x;
-            int32_t ny = ms->y - drag_offset_y;
-            if (nx < -drag_window->w + 60) nx = -drag_window->w + 60;
-            if (nx > scr_w - 60) nx = scr_w - 60;
-            if (ny < 0) ny = 0;
-            if (ny > scr_h - WM_TASKBAR_HEIGHT - WM_TITLEBAR_HEIGHT) {
-                ny = scr_h - WM_TASKBAR_HEIGHT - WM_TITLEBAR_HEIGHT;
-            }
-            drag_window->x = nx;
-            drag_window->y = ny;
-        } else {
-            drag_window = NULL;
+    if (dock_x < 12) dock_x = 12;
+    gfx_draw_shadow(dock_x, bar_y, dock_w, TASKBAR_H, 14, 7);
+    gfx_fill_acrylic(dock_x, bar_y, dock_w, TASKBAR_H, 14, pal->taskbar_tint);
+
+    {
+        int32_t sx = dock_x + 12, sy = bar_y + 7;
+        bool hover = (mx >= sx && mx < sx + 36 && my >= sy && my < sy + 36);
+        if (start_open || hover) {
+            gfx_fill_rounded_rect_aa(sx, sy, 36, 36, 8, ARGB(95, 76, 154, 255));
         }
+        gfx_fill_rounded_rect_aa(sx + 7,  sy + 7,  10, 10, 2, RGB(58, 152, 255));
+        gfx_fill_rounded_rect_aa(sx + 19, sy + 7,  10, 10, 2, RGB(64, 212, 232));
+        gfx_fill_rounded_rect_aa(sx + 7,  sy + 19, 10, 10, 2, RGB(88, 124, 246));
+        gfx_fill_rounded_rect_aa(sx + 19, sy + 19, 10, 10, 2, RGB(104, 232, 198));
     }
 
-    /* Нажатия и отпускания кнопок мыши */
-    if (ms->left_btn && !prev_left_btn) {
-        handle_left_mouse_down(ms->x, ms->y);
-    } else if (!ms->left_btn && prev_left_btn) {
-        if (active_mouse_win != NULL) {
-            int32_t cx, cy, cw, ch;
-            wm_get_client_rect(active_mouse_win, &cx, &cy, &cw, &ch);
-            if (active_mouse_win->on_mouse_up != NULL) {
-                active_mouse_win->on_mouse_up(active_mouse_win,
-                                                ms->x - cx, ms->y - cy, WM_MOUSE_LEFT);
-            }
-            active_mouse_win = NULL;
-        }
+    for (i = 0u; i < 5u; i++) {
+        int32_t ix = dock_x + 12 + (int32_t)((i + 1u) * 44u);
+        int32_t iy = bar_y + 7;
+        bool hover = (mx >= ix && mx < ix + 36 && my >= iy && my < iy + 36);
+        if (hover) gfx_fill_rounded_rect_aa(ix, iy, 36, 36, 8, pal->control_hover);
+        draw_app_badge(ix + 2, iy + 2, 32, all_apps[i].badge, all_apps[i].accent);
     }
 
-    /* Правая кнопка */
-    if (ms->right_btn && !prev_right_btn) {
-        wm_window_t *hit = wm_window_at(ms->x, ms->y);
-        if (hit != NULL) {
-            int32_t cx, cy, cw, ch;
-            wm_focus_window(hit);
-            wm_get_client_rect(hit, &cx, &cy, &cw, &ch);
-            if (pt_in_rect(ms->x, ms->y, cx, cy, cw, ch) && hit->on_mouse_down != NULL) {
-                hit->on_mouse_down(hit, ms->x - cx, ms->y - cy, WM_MOUSE_RIGHT);
-            }
-        }
+    for (i = 0u; i < win_count; i++) {
+        const wm_window_t *w = find_win_by_id(z_order[i]);
+        int32_t ix = dock_x + 12 + (int32_t)((dock_count + i) * 44u);
+        int32_t iy = bar_y + 7;
+        bool is_foc = (w != NULL && w->id == focused_id && !w->minimized);
+        uint32_t col = w ? w->accent_color : pal->accent;
+        if (is_foc) gfx_fill_rounded_rect_aa(ix, iy, 36, 36, 8, ARGB(95, 255, 255, 255));
+        draw_app_badge(ix + 3, iy + 3, 30, badge_for_color(col), col);
+        gfx_fill_rounded_rect_aa(ix + (is_foc ? 8 : 13), iy + 34, is_foc ? 20 : 10, 3, 1,
+                                 is_foc ? pal->accent : pal->text_secondary);
     }
 
-    /* Средняя кнопка */
-    if (ms->middle_btn && !prev_mid_btn) {
-        wm_window_t *hit = wm_window_at(ms->x, ms->y);
-        if (hit != NULL) {
-            int32_t cx, cy, cw, ch;
-            wm_focus_window(hit);
-            wm_get_client_rect(hit, &cx, &cy, &cw, &ch);
-            if (pt_in_rect(ms->x, ms->y, cx, cy, cw, ch) && hit->on_mouse_down != NULL) {
-                hit->on_mouse_down(hit, ms->x - cx, ms->y - cy, WM_MOUSE_MIDDLE);
-            }
-        }
-    }
+    {
+        int32_t tray_w = 248;
+        int32_t tray_x = scr_w - tray_w - 14;
+        rtc_time_t rt;
+        net_status_t ns;
+        char clk[16], dat[16];
 
-    /* Движение внутри активного/наведённого окна */
-    if (ms->x != prev_mouse_x || ms->y != prev_mouse_y) {
-        wm_window_t *target = (active_mouse_win != NULL) ? active_mouse_win
-                                                         : wm_window_at(ms->x, ms->y);
-        if (target != NULL && target->on_mouse_move != NULL) {
-            int32_t cx, cy, cw, ch;
-            wm_get_client_rect(target, &cx, &cy, &cw, &ch);
-            if (active_mouse_win != NULL || pt_in_rect(ms->x, ms->y, cx, cy, cw, ch)) {
-                target->on_mouse_move(target, ms->x - cx, ms->y - cy);
-            }
-        }
-    }
+        rtc_read(&rt);
+        net_get_status(&ns);
+        ksnprintf(clk, sizeof(clk), "%02u:%02u", rt.hour, rt.minute);
+        ksnprintf(dat, sizeof(dat), "%02u.%02u", rt.day, rt.month);
 
-    /* Колесо прокрутки */
-    if (ms->scroll_delta != 0) {
-        wm_window_t *hit = wm_window_at(ms->x, ms->y);
-        if (hit != NULL && hit->on_scroll != NULL) {
-            hit->on_scroll(hit, ms->scroll_delta);
-        }
-    }
+        gfx_draw_shadow(tray_x, bar_y, tray_w, TASKBAR_H, 14, 6);
+        gfx_fill_acrylic(tray_x, bar_y, tray_w, TASKBAR_H, 14, pal->taskbar_tint);
 
-    prev_left_btn  = ms->left_btn;
-    prev_right_btn = ms->right_btn;
-    prev_mid_btn   = ms->middle_btn;
-    prev_mouse_x   = ms->x;
-    prev_mouse_y   = ms->y;
+        gfx_draw_string(tray_x + 12, bar_y + 16, ns.nic_present ? "NET" : "OFF",
+                        ns.nic_present ? RGB(72, 224, 152) : pal->text_secondary, 0u);
+        gfx_draw_string(tray_x + 54, bar_y + 16, audio_is_muted() ? "MUTE" : "VOL",
+                        audio_is_muted() ? RGB(236, 98, 98) : pal->text_primary, 0u);
+        gfx_fill_rounded_rect_aa(tray_x + 102, bar_y + 10, 34, 30, 6, pal->control_bg);
+        gfx_draw_string(tray_x + 109, bar_y + 16,
+                        keyboard_get_layout() == KBD_LAYOUT_RU ? "RU" : "EN",
+                        pal->text_primary, 0u);
+        gfx_draw_string(tray_x + 148, bar_y + 7,  clk, pal->text_primary, 0u);
+        gfx_draw_string(tray_x + 148, bar_y + 25, dat, pal->text_secondary, 0u);
+        gfx_fill_rounded_rect_aa(tray_x + 208, bar_y + 10, 30, 30, 6,
+                                 action_open ? pal->accent : pal->control_bg);
+        gfx_fill_circle_aa(tray_x + 223, bar_y + 25, 5,
+                           (notif_count > 0u) ? RGB(255, 198, 68) : COLOR_WHITE);
+    }
 }
 
-static void handle_keyboard_input(void)
+static void draw_start_menu(int32_t mx, int32_t my)
 {
-    key_event_t ev;
-    while (keyboard_poll_event(&ev)) {
-        wm_window_t *focused;
-        if (!ev.pressed) {
-            continue;
-        }
-        /* Ctrl+Esc открывает/закрывает меню Horizon */
-        if (ev.ctrl && ev.code == KEY_ESCAPE) {
-            start_menu_open = !start_menu_open;
-            continue;
-        }
-        /* Alt+F4 закрывает активное окно */
-        if (ev.alt && ev.code == KEY_F4) {
-            focused = wm_top_visible_window();
-            if (focused != NULL) {
-                wm_close_window(focused);
-            }
-            continue;
-        }
-        focused = wm_top_visible_window();
-        if (focused != NULL && focused->on_key != NULL) {
-            focused->on_key(focused, &ev);
+    int32_t scr_w = (int32_t)gfx_get_width();
+    int32_t scr_h = (int32_t)gfx_get_height();
+    const gfx_palette_t *pal = gfx_palette();
+    int32_t mw = 480, mh = 430;
+    int32_t sx = (scr_w - mw) / 2;
+    int32_t sy = scr_h - TASKBAR_H - TASKBAR_PAD_B - mh - 12;
+    int32_t i, vis = 0;
+
+    gfx_draw_shadow(sx, sy, mw, mh, 14, 10);
+    gfx_fill_acrylic(sx, sy, mw, mh, 14,
+                     pal->mode == THEME_DARK ? ARGB(235, 22, 27, 40) : ARGB(238, 244, 248, 255));
+
+    gfx_fill_rounded_rect_aa(sx + 20, sy + 18, mw - 40, 36, 8, pal->control_bg);
+    gfx_draw_string(sx + 32, sy + 27,
+                    start_search[0] ? start_search : "Поиск приложений (введите с клавиатуры)...",
+                    start_search[0] ? pal->text_primary : pal->text_secondary, 0u);
+
+    for (i = 0; i < 11; i++) {
+        int32_t col, row, ax, ay, lw;
+        bool hover;
+        if (start_search[0] != '\0' && strcasestr(all_apps[i].label, start_search) == NULL) continue;
+        col = vis % 4; row = vis / 4;
+        ax = sx + 22 + col * 110; ay = sy + 72 + row * 94;
+        hover = (mx >= ax && mx < ax + 104 && my >= ay && my < ay + 86);
+        if (hover) gfx_fill_rounded_rect_aa(ax, ay, 104, 86, 8, pal->control_hover);
+        draw_app_badge(ax + 32, ay + 10, 40, all_apps[i].badge, all_apps[i].accent);
+        lw = gfx_measure_string(all_apps[i].label);
+        gfx_draw_string(ax + 52 - lw / 2, ay + 58, all_apps[i].label, pal->text_primary, 0u);
+        vis++;
+    }
+
+    gfx_fill_rect_alpha(sx + 16, sy + mh - 58, mw - 32, 1, pal->win_border);
+    gfx_draw_string(sx + 24, sy + mh - 38, "Horizon User", pal->text_primary, 0u);
+
+    gfx_fill_rounded_rect_aa(sx + 202, sy + mh - 46, 88, 32, 6, pal->control_bg);
+    gfx_draw_string(sx + 210, sy + mh - 39, "Recovery", pal->text_primary, 0u);
+
+    gfx_fill_rounded_rect_aa(sx + 298, sy + mh - 46, 82, 32, 6, pal->control_bg);
+    gfx_draw_string(sx + 308, sy + mh - 39, "Рестарт", pal->text_primary, 0u);
+
+    gfx_fill_rounded_rect_aa(sx + 388, sy + mh - 46, 72, 32, 6, RGB(196, 56, 70));
+    gfx_draw_string(sx + 398, sy + mh - 39, "Выкл.", COLOR_WHITE, 0u);
+}
+
+static void draw_action_center(void)
+{
+    int32_t scr_w = (int32_t)gfx_get_width();
+    int32_t scr_h = (int32_t)gfx_get_height();
+    const gfx_palette_t *pal = gfx_palette();
+    int32_t aw = 320, ah = 390;
+    int32_t ax = scr_w - aw - 14;
+    int32_t ay = scr_h - TASKBAR_H - TASKBAR_PAD_B - ah - 12;
+    uint32_t i;
+
+    gfx_draw_shadow(ax, ay, aw, ah, 14, 9);
+    gfx_fill_acrylic(ax, ay, aw, ah, 14,
+                     pal->mode == THEME_DARK ? ARGB(236, 24, 29, 44) : ARGB(238, 245, 249, 255));
+    gfx_draw_string(ax + 18, ay + 14, "Центр уведомлений", pal->text_primary, 0u);
+
+    {
+        const char *qlabels[4] = {
+            pal->mode == THEME_DARK ? "Тема: Dark" : "Тема: Light",
+            gfx_get_night_light() ? "Ноч. свет ON" : "Ноч. свет",
+            gfx_get_high_perf() ? "Макс. FPS ON" : "Макс. FPS",
+            audio_is_muted() ? "Звук: Выкл" : "Звук: Вкл"
+        };
+        bool qact[4] = {
+            pal->mode == THEME_LIGHT, gfx_get_night_light(),
+            gfx_get_high_perf(), !audio_is_muted()
+        };
+        int32_t q;
+        for (q = 0; q < 4; q++) {
+            int32_t qx = ax + 16 + (q % 2) * 146;
+            int32_t qy = ay + 48 + (q / 2) * 48;
+            gfx_fill_rounded_rect_aa(qx, qy, 138, 40, 8,
+                                     qact[q] ? pal->accent : pal->control_bg);
+            gfx_draw_string(qx + 10, qy + 11, qlabels[q],
+                            qact[q] ? COLOR_WHITE : pal->text_primary, 0u);
         }
     }
+
+    gfx_draw_string(ax + 18, ay + 154, "События системы:", pal->text_secondary, 0u);
+    for (i = 0u; i < notif_count && i < 4u; i++) {
+        int32_t ny = ay + 180 + (int32_t)i * 48;
+        const notif_item_t *n = &notifs[notif_count - 1u - i];
+        gfx_fill_rounded_rect_aa(ax + 16, ny, aw - 32, 42, 6, pal->win_surface);
+        gfx_draw_string(ax + 24, ny + 4,  n->title, pal->accent, 0u);
+        gfx_draw_string(ax + 24, ny + 22, n->body,  pal->text_secondary, 0u);
+    }
+}
+
+static void draw_context_menu(int32_t mx, int32_t my)
+{
+    static const char *items[5] = {
+        "Обновить рабочий стол",
+        "Создать заметку",
+        "Следующие обои",
+        "Снимок экрана (.bmp)",
+        "Параметры экрана"
+    };
+    const gfx_palette_t *pal = gfx_palette();
+    int32_t cw = 230, ch = 176, i;
+
+    gfx_draw_shadow(ctx_menu_x, ctx_menu_y, cw, ch, 10, 7);
+    gfx_fill_acrylic(ctx_menu_x, ctx_menu_y, cw, ch, 10,
+                     pal->mode == THEME_DARK ? ARGB(240, 26, 32, 48) : ARGB(240, 248, 251, 255));
+    for (i = 0; i < 5; i++) {
+        int32_t iy = ctx_menu_y + 8 + i * 32;
+        bool hover = (mx >= ctx_menu_x + 6 && mx < ctx_menu_x + cw - 6 && my >= iy && my < iy + 28);
+        if (hover) gfx_fill_rounded_rect_aa(ctx_menu_x + 6, iy, cw - 12, 28, 6, pal->accent);
+        gfx_draw_string(ctx_menu_x + 16, iy + 5, items[i],
+                        hover ? COLOR_WHITE : pal->text_primary, 0u);
+    }
+}
+
+static void render_scene(int32_t mx, int32_t my)
+{
+    int32_t scr_w = (int32_t)gfx_get_width();
+    int32_t scr_h = (int32_t)gfx_get_height();
+    uint32_t i;
+
+    gfx_blit_wallpaper(0, 0, scr_w, scr_h);
+    draw_desktop_icons(mx, my);
+
+    for (i = 0u; i < win_count; i++) {
+        wm_window_t *w = find_win_by_id(z_order[i]);
+        if (w != NULL && !w->minimized) {
+            draw_window(w, w->id == focused_id, mx, my);
+        }
+    }
+
+    if (start_open)    draw_start_menu(mx, my);
+    if (action_open)   draw_action_center();
+    if (ctx_menu_open) draw_context_menu(mx, my);
+
+    if (notif_count > 0u && timer_get_uptime_ms() < toast_until_ms && !action_open) {
+        const notif_item_t *t = &notifs[notif_count - 1u];
+        const gfx_palette_t *pal = gfx_palette();
+        int32_t tx = scr_w - 310, ty = 16;
+        gfx_draw_shadow(tx, ty, 294, 58, 10, 6);
+        gfx_fill_acrylic(tx, ty, 294, 58, 10, pal->win_surface);
+        gfx_draw_string(tx + 14, ty + 8,  t->title, pal->accent, 0u);
+        gfx_draw_string(tx + 14, ty + 30, t->body,  pal->text_primary, 0u);
+    }
+
+    if (alt_tab_open && win_count > 0u) {
+        const gfx_palette_t *pal = gfx_palette();
+        int32_t bw = (int32_t)(win_count * 120u + 24u);
+        int32_t bx = (scr_w - bw) / 2, by = (scr_h - 90) / 2;
+        gfx_draw_shadow(bx, by, bw, 90, 12, 8);
+        gfx_fill_acrylic(bx, by, bw, 90, 12, pal->taskbar_tint);
+        for (i = 0u; i < win_count; i++) {
+            const wm_window_t *w = find_win_by_id(z_order[i]);
+            int32_t cx = bx + 12 + (int32_t)i * 120;
+            if (i == (alt_tab_idx % win_count)) {
+                gfx_fill_rounded_rect_aa(cx, by + 10, 112, 70, 8, pal->accent);
+            }
+            if (w != NULL) {
+                draw_app_badge(cx + 40, by + 16, 32, badge_for_color(w->accent_color), pal->control_bg);
+                gfx_draw_string(cx + 8, by + 54, w->title, COLOR_WHITE, 0u);
+            }
+        }
+    }
+
+    draw_taskbar(mx, my);
+}
+
+static void handle_mouse_down(int32_t mx, int32_t my, uint8_t btn)
+{
+    int32_t scr_w = (int32_t)gfx_get_width();
+    int32_t scr_h = (int32_t)gfx_get_height();
+    int32_t bar_y = scr_h - TASKBAR_H - TASKBAR_PAD_B;
+    int32_t j;
+    uint32_t i;
+
+    if (ctx_menu_open) {
+        if (btn == WM_MOUSE_LEFT && mx >= ctx_menu_x && mx < ctx_menu_x + 230 &&
+            my >= ctx_menu_y && my < ctx_menu_y + 176) {
+            int32_t item = (my - ctx_menu_y - 8) / 32;
+            ctx_menu_open = false;
+            if (item == 0) wm_invalidate_all();
+            else if (item == 1) app_notepad_launch(NULL);
+            else if (item == 2) gfx_set_wallpaper((uint8_t)(gfx_get_wallpaper() + 1u));
+            else if (item == 3) {
+                char path[64];
+                ksnprintf(path, sizeof(path), "/home/Pictures/shot_%u.bmp", shot_counter++);
+                gfx_save_bmp_rect(path, 0, 0, scr_w, scr_h);
+                wm_notify("Screenshot saved", path);
+            } else if (item == 4) app_settings_launch();
+            return;
+        }
+        ctx_menu_open = false;
+    }
+
+    if (start_open) {
+        int32_t mw = 480, mh = 430;
+        int32_t sx = (scr_w - mw) / 2, sy = bar_y - mh - 12;
+        if (mx >= sx && mx < sx + mw && my >= sy && my < sy + mh) {
+            int32_t vis = 0;
+            if (my >= sy + mh - 46 && my < sy + mh - 14) {
+                if (mx >= sx + 202 && mx < sx + 290) { start_open = false; system_reboot_to_recovery(); return; }
+                if (mx >= sx + 298 && mx < sx + 380) system_reboot();
+                if (mx >= sx + 388 && mx < sx + 460) system_shutdown();
+            }
+            for (j = 0; j < 11; j++) {
+                int32_t col, row, ax, ay;
+                if (start_search[0] != '\0' && strcasestr(all_apps[j].label, start_search) == NULL) continue;
+                col = vis % 4; row = vis / 4;
+                ax = sx + 22 + col * 110; ay = sy + 72 + row * 94;
+                if (mx >= ax && mx < ax + 104 && my >= ay && my < ay + 86) {
+                    start_open = false;
+                    audio_play_sfx(AUDIO_SND_CLICK);
+                    all_apps[j].launch();
+                    return;
+                }
+                vis++;
+            }
+            return;
+        }
+        start_open = false;
+    }
+
+    if (action_open) {
+        int32_t aw = 320, ah = 390;
+        int32_t ax = scr_w - aw - 14, ay = bar_y - ah - 12;
+        if (mx >= ax && mx < ax + aw && my >= ay && my < ay + ah) {
+            int32_t q;
+            for (q = 0; q < 4; q++) {
+                int32_t qx = ax + 16 + (q % 2) * 146;
+                int32_t qy = ay + 48 + (q / 2) * 48;
+                if (mx >= qx && mx < qx + 138 && my >= qy && my < qy + 40) {
+                    if (q == 0) gfx_set_theme(gfx_get_theme() == THEME_DARK ? THEME_LIGHT : THEME_DARK);
+                    else if (q == 1) gfx_set_night_light(!gfx_get_night_light());
+                    else if (q == 2) gfx_set_high_perf(!gfx_get_high_perf());
+                    else if (q == 3) audio_toggle_mute();
+                    audio_play_sfx(AUDIO_SND_CLICK);
+                    wm_invalidate_all();
+                    return;
+                }
+            }
+            return;
+        }
+        action_open = false;
+    }
+
+    if (my >= bar_y && my < bar_y + TASKBAR_H) {
+        uint32_t total_slots = 6u + win_count;
+        int32_t dock_w = (int32_t)(total_slots * 44u + 28u);
+        int32_t dock_x = (scr_w - dock_w) / 2;
+        int32_t tray_x = scr_w - 248 - 14;
+        if (dock_x < 12) dock_x = 12;
+
+        if (mx >= dock_x + 12 && mx < dock_x + 48) {
+            start_open = !start_open;
+            start_search[0] = '\0';
+            audio_play_sfx(AUDIO_SND_CLICK);
+            wm_invalidate_all();
+            return;
+        }
+        for (i = 0u; i < 5u; i++) {
+            int32_t ix = dock_x + 12 + (int32_t)((i + 1u) * 44u);
+            if (mx >= ix && mx < ix + 36) {
+                audio_play_sfx(AUDIO_SND_CLICK);
+                all_apps[i].launch();
+                return;
+            }
+        }
+        for (i = 0u; i < win_count; i++) {
+            int32_t ix = dock_x + 12 + (int32_t)((6u + i) * 44u);
+            if (mx >= ix && mx < ix + 36) {
+                wm_window_t *w = find_win_by_id(z_order[i]);
+                if (w != NULL) {
+                    if (w->id == focused_id && !w->minimized) wm_minimize_window(w);
+                    else wm_focus_window(w);
+                }
+                return;
+            }
+        }
+        if (mx >= tray_x) {
+            if (mx >= tray_x + 50 && mx < tray_x + 98) audio_toggle_mute();
+            else if (mx >= tray_x + 100 && mx < tray_x + 140) keyboard_toggle_layout();
+            else if (mx >= tray_x + 200) action_open = !action_open;
+            audio_play_sfx(AUDIO_SND_CLICK);
+            wm_invalidate_all();
+            return;
+        }
+    }
+
+    for (j = (int32_t)win_count - 1; j >= 0; j--) {
+        wm_window_t *w = find_win_by_id(z_order[j]);
+        if (w == NULL || w->minimized) continue;
+        if (mx >= w->x && mx < w->x + w->w && my >= w->y && my < w->y + w->h) {
+            wm_focus_window(w);
+            if (my < w->y + TITLEBAR_H) {
+                if (btn == WM_MOUSE_LEFT) {
+                    if (mx >= w->x + w->w - 36 && mx < w->x + w->w - 8) { wm_close_window(w); return; }
+                    if (mx >= w->x + w->w - 68 && mx < w->x + w->w - 40) { wm_toggle_maximize_window(w); return; }
+                    if (mx >= w->x + w->w - 100 && mx < w->x + w->w - 72) { wm_minimize_window(w); return; }
+                    if (!w->maximized) {
+                        drag_win_id = w->id;
+                        drag_off_x = mx - w->x;
+                        drag_off_y = my - w->y;
+                    }
+                }
+            } else if (!w->maximized && btn == WM_MOUSE_LEFT &&
+                       mx >= w->x + w->w - 14 && my >= w->y + w->h - 14) {
+                resize_win_id = w->id;
+                resize_start_w = w->w; resize_start_h = w->h;
+                resize_start_mx = mx; resize_start_my = my;
+            } else if (w->on_mouse_down != NULL) {
+                w->on_mouse_down(w, mx - (w->x + WM_BORDER_SIZE), my - (w->y + TITLEBAR_H), btn);
+            }
+            wm_invalidate_all();
+            return;
+        }
+    }
+
+    {
+        int32_t max_rows = (scr_h - TASKBAR_H - 48) / 86;
+        int32_t col = 0, row = 0;
+        if (max_rows < 1) max_rows = 1;
+        for (j = 0; j < 8; j++) {
+            int32_t ix = 18 + col * 98, iy = 18 + row * 86;
+            if (mx >= ix && mx < ix + 86 && my >= iy && my < iy + 78) {
+                uint32_t now = timer_get_uptime_ms();
+                sel_desktop_icon = j;
+                if (btn == WM_MOUSE_LEFT && last_click_icon == j && (uint32_t)(now - last_click_ms) < 420u) {
+                    audio_play_sfx(AUDIO_SND_CLICK);
+                    all_apps[j].launch();
+                    last_click_icon = -1;
+                } else {
+                    last_click_icon = j;
+                    last_click_ms = now;
+                }
+                wm_invalidate_all();
+                return;
+            }
+            row++;
+            if (row >= max_rows) { row = 0; col++; }
+        }
+    }
+
+    sel_desktop_icon = -1;
+    if (btn == WM_MOUSE_RIGHT) {
+        ctx_menu_open = true;
+        ctx_menu_x = (mx + 230 > scr_w) ? (scr_w - 234) : mx;
+        ctx_menu_y = (my + 176 > bar_y) ? (bar_y - 180) : my;
+    }
+    wm_invalidate_all();
+}
+
+void wm_init(void)
+{
+    memset(windows, 0, sizeof(windows));
+    memset(notifs, 0, sizeof(notifs));
+    memset(extra_apps, 0, sizeof(extra_apps));
+    win_count = 0u;
+    focused_id = 0u;
+    start_open = false;
+    action_open = false;
+    ctx_menu_open = false;
+    need_recomposite = true;
+    mouse_get_state(&prev_ms);
+    wm_notify("HorizonOS 2.0.0", "Aurora Fluent Edition ready");
 }
 
 void wm_step(void)
 {
     mouse_state_t ms;
-    uint32_t now_ms = timer_get_uptime_ms();
-    uint32_t i;
-    wm_window_t *top;
+    key_event_t ev;
+    rtc_time_t rt;
+    uint32_t now = timer_get_uptime_ms();
+    bool cursor_moved;
 
-    if (!gfx_is_initialized()) {
-        return;
-    }
-
+    net_poll();
     mouse_get_state(&ms);
-    handle_mouse_input(&ms);
-    handle_keyboard_input();
+    cursor_moved = (ms.x != prev_ms.x || ms.y != prev_ms.y);
 
-    if ((uint32_t)(now_ms - last_rtc_poll_ms) >= 500u) {
-        rtc_read(&cached_rtc);
-        last_rtc_poll_ms = now_ms;
+    if (drag_win_id != 0u) {
+        if (!ms.left_btn) drag_win_id = 0u;
+        else if (cursor_moved) {
+            wm_window_t *w = find_win_by_id(drag_win_id);
+            if (w != NULL) {
+                w->x = ms.x - drag_off_x;
+                w->y = (ms.y - drag_off_y < 0) ? 0 : (ms.y - drag_off_y);
+                need_recomposite = true;
+            }
+        }
+    } else if (resize_win_id != 0u) {
+        if (!ms.left_btn) resize_win_id = 0u;
+        else if (cursor_moved) {
+            wm_window_t *w = find_win_by_id(resize_win_id);
+            if (w != NULL) {
+                int32_t nw = resize_start_w + (ms.x - resize_start_mx);
+                int32_t nh = resize_start_h + (ms.y - resize_start_my);
+                w->w = (nw < 240) ? 240 : nw;
+                w->h = (nh < 170) ? 170 : nh;
+                need_recomposite = true;
+            }
+        }
     }
 
-    /* Запрещаем вытеснение на время перерисовки кадра, чтобы фоновые потоки
-     * не вмешивались в состояние окон. */
-    task_preempt_disable();
-
-    draw_desktop_background();
-
-    top = wm_top_visible_window();
-    for (i = 0u; i < window_count; i++) {
-        draw_window(windows[i], windows[i] == top);
+    if (ms.left_btn && !prev_ms.left_btn)  handle_mouse_down(ms.x, ms.y, WM_MOUSE_LEFT);
+    if (ms.right_btn && !prev_ms.right_btn) handle_mouse_down(ms.x, ms.y, WM_MOUSE_RIGHT);
+    if (!ms.left_btn && prev_ms.left_btn && focused_id != 0u) {
+        wm_window_t *w = find_win_by_id(focused_id);
+        if (w != NULL && w->on_mouse_up != NULL && !w->minimized) {
+            w->on_mouse_up(w, ms.x - (w->x + WM_BORDER_SIZE), ms.y - (w->y + TITLEBAR_H), WM_MOUSE_LEFT);
+            need_recomposite = true;
+        }
+    }
+    if (ms.scroll_delta != 0 && focused_id != 0u) {
+        wm_window_t *w = find_win_by_id(focused_id);
+        if (w != NULL && w->on_scroll != NULL && !w->minimized) {
+            w->on_scroll(w, ms.scroll_delta);
+            need_recomposite = true;
+        }
     }
 
-    draw_start_menu();
-    draw_taskbar();
-    draw_mouse_cursor(ms.x, ms.y);
+    while (keyboard_poll_event(&ev)) {
+        if (!ev.pressed) {
+            if (alt_tab_open && !ev.alt) {
+                alt_tab_open = false;
+                if (win_count > 0u) wm_focus_window(find_win_by_id(z_order[alt_tab_idx % win_count]));
+                need_recomposite = true;
+            }
+            continue;
+        }
+        if (ev.code == KEY_LWIN) {
+            start_open = !start_open;
+            start_search[0] = '\0';
+            need_recomposite = true;
+            continue;
+        }
+        if (ev.code == KEY_PRTSC) {
+            char path[64];
+            ksnprintf(path, sizeof(path), "/home/Pictures/shot_%u.bmp", shot_counter++);
+            gfx_save_bmp_rect(path, 0, 0, (int32_t)gfx_get_width(), (int32_t)gfx_get_height());
+            wm_notify("Screenshot saved", path);
+            continue;
+        }
+        if (ev.ctrl && ev.shift && ev.code == KEY_ESCAPE) { app_taskmgr_launch(); continue; }
+        if (ev.win && (ev.ch == 'e' || ev.ch == 'E'))      { app_explorer_launch(); continue; }
+        if (ev.win && (ev.ch == 'r' || ev.ch == 'R'))      { app_terminal_launch(); continue; }
+        if (ev.alt && ev.code == KEY_F4) {
+            if (focused_id != 0u) wm_close_window_by_id(focused_id);
+            continue;
+        }
+        if (ev.alt && ev.code == KEY_TAB) {
+            if (win_count > 1u) {
+                if (!alt_tab_open) { alt_tab_open = true; alt_tab_idx = win_count - 2u; }
+                else alt_tab_idx = (alt_tab_idx + win_count - 1u) % win_count;
+                need_recomposite = true;
+            }
+            continue;
+        }
+        if (start_open) {
+            size_t sl = strlen(start_search);
+            if (ev.code == KEY_ESCAPE) start_open = false;
+            else if (ev.code == KEY_BACKSPACE && sl > 0u) start_search[sl - 1u] = '\0';
+            else if (ev.code == KEY_CHAR && ev.ch >= 0x20u && sl + 1u < sizeof(start_search)) {
+                start_search[sl] = (char)ev.ch; start_search[sl + 1u] = '\0';
+            }
+            need_recomposite = true;
+            continue;
+        }
+        if (focused_id != 0u) {
+            wm_window_t *w = find_win_by_id(focused_id);
+            if (w != NULL && w->on_key != NULL && !w->minimized) {
+                w->on_key(w, &ev);
+                need_recomposite = true;
+            }
+        }
+    }
 
-    gfx_flip();
+    if (!need_recomposite && (uint32_t)(now - last_anim_ms) >= 45u) {
+        uint32_t wi;
+        for (wi = 0u; wi < win_count; wi++) {
+            const wm_window_t *w = find_win_by_id(z_order[wi]);
+            if (w != NULL && !w->minimized &&
+                ((uint32_t)(now - w->open_anim_start_ms) < 220u ||
+                 w->accent_color == all_apps[5].accent ||
+                 w->accent_color == all_apps[10].accent)) {
+                need_recomposite = true;
+                break;
+            }
+        }
+        if (toast_until_ms > 0u && now >= toast_until_ms) {
+            toast_until_ms = 0u;
+            need_recomposite = true;
+        }
+        last_anim_ms = now;
+    }
 
-    task_preempt_enable();
+    rtc_read(&rt);
+    if (rt.minute != last_minute) {
+        last_minute = rt.minute;
+        need_recomposite = true;
+    }
+
+    if (need_recomposite) {
+        gfx_cursor_restore();
+        render_scene(ms.x, ms.y);
+        gfx_mark_all_dirty();
+        gfx_present_dirty();
+        gfx_cursor_save_and_draw(ms.x, ms.y);
+        need_recomposite = false;
+    } else if (cursor_moved) {
+        if (start_open || ctx_menu_open ||
+            ms.y >= (int32_t)gfx_get_height() - TASKBAR_H - TASKBAR_PAD_B - 4) {
+            gfx_cursor_restore();
+            render_scene(ms.x, ms.y);
+            gfx_mark_all_dirty();
+            gfx_present_dirty();
+            gfx_cursor_save_and_draw(ms.x, ms.y);
+        } else {
+            gfx_cursor_restore();
+            gfx_cursor_save_and_draw(ms.x, ms.y);
+        }
+    }
+
+    prev_ms = ms;
 }

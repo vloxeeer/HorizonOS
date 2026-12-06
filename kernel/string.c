@@ -724,3 +724,43 @@ int ksprintf(char *buf, const char *fmt, ...)
     va_end(ap);
     return ret;
 }
+
+int strncasecmp(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0u; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+char *strcasestr(const char *haystack, const char *needle)
+{
+    size_t nlen;
+    if (haystack == NULL || needle == NULL) return NULL;
+    nlen = strlen(needle);
+    if (nlen == 0u) return (char *)(uintptr_t)haystack;
+    while (*haystack != '\0') {
+        if (strncasecmp(haystack, needle, nlen) == 0) {
+            return (char *)(uintptr_t)haystack;
+        }
+        haystack++;
+    }
+    return NULL;
+}
+
+char *strtrim(char *s)
+{
+    char *end;
+    if (s == NULL) return NULL;
+    while (*s != '\0' && isspace((unsigned char)*s)) s++;
+    if (*s == '\0') return s;
+    end = s + strlen(s) - 1;
+    while (end > s && isspace((unsigned char)*end)) {
+        *end-- = '\0';
+    }
+    return s;
+}

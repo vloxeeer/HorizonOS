@@ -1,33 +1,16 @@
-# HorizonOS — игнорируемые файлы сборки
-# Артефакты компиляции (пересоздаются через make)
+# Build artifacts
 *.o
 *.elf
 *.iso
 *.bin
 *.img
-
-# Копия ядра внутри ISO-каталога (создаётся правилом make iso)
+*.log
 iso/boot/HorizonOS.elf
 
-# Отладочные символы и дампы
-*.sym
-*.map
-core
-core.*
-*.core
-
-# Редакторы и IDE
+# Editors / OS
 .vscode/
 .idea/
 *.swp
-*.swo
 *~
 .DS_Store
-
-# Логи QEMU/VirtualBox
-*.log
-serial.log
-
-# Временные файлы
-*.tmp
-*.bak
+Thumbs.db

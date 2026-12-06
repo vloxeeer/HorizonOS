@@ -147,4 +147,31 @@ static inline void nop(void)
     __asm__ volatile ("nop" ::: "memory");
 }
 
+static inline void wbinvd(void)
+{
+    __asm__ volatile ("wbinvd" ::: "memory");
+}
+
+static inline void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
+                         uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile ("cpuid"
+                      : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                      : "a"(leaf), "c"(0u));
+}
+
+static inline uint64_t rdmsr(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t val)
+{
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFu);
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" : : "a"(lo), "d"(hi), "c"(msr));
+}
+
 #endif /* HORIZON_IO_H */

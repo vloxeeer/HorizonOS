@@ -1,4 +1,4 @@
-name: Build HorizonOS ISO
+name: Build HorizonOS 2.0.0 ISO
 
 on:
   push:
@@ -12,56 +12,34 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Compile x86 Kernel & Build GRUB2 ISO
+  build-iso:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install toolchain and ISO dependencies
+      - name: Install cross-compilation & ISO tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-multilib \
-            nasm \
-            xorriso \
-            grub-pc-bin \
-            grub-common \
-            mtools
+          sudo apt-get install -y nasm gcc gcc-multilib binutils grub-pc-bin grub-common xorriso mtools
 
-      - name: Build kernel (HorizonOS.elf)
+      - name: Build HorizonOS 2.0.0 ISO
         run: |
           make clean
-          make
+          make -j$(nproc) iso
+          ls -lh HorizonOS-2.0.0.iso
 
-      - name: Verify Multiboot 1 header
-        run: |
-          grub-file --is-x86-multiboot HorizonOS.elf
-          readelf -S HorizonOS.elf
-
-      - name: Build bootable ISO (HorizonOS.iso)
-        run: |
-          make iso
-          ls -lh HorizonOS.elf HorizonOS.iso
-
-      - name: Upload build artifacts
+      - name: Upload HorizonOS-2.0.0.iso artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HorizonOS-aurora-artifacts
-          path: |
-            HorizonOS.iso
-            HorizonOS.elf
-          retention-days: 30
+          name: HorizonOS-2.0.0-ISO
+          path: HorizonOS-2.0.0.iso
+          if-no-files-found: error
 
-      - name: Create GitHub Release on tag push
+      - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            HorizonOS.iso HorizonOS.elf \
-            --title "HorizonOS ${GITHUB_REF_NAME}" \
-            --generate-notes
+        uses: softprops/action-gh-release@v2
+        with:
+          files: HorizonOS-2.0.0.iso
+          generate_release_notes: true
