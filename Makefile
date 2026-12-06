@@ -42,7 +42,7 @@ KVM_FLAG := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-enable-kvm")
 # -mno-red-zone        — запретить red zone (безопасно для прерываний)
 # -mno-sse -mno-mmx    — не генерировать SSE/MMX в общем коде ядра и IRQ
 # -Wall -Wextra -Werror— строгая проверка: ни одного предупреждения
-CFLAGS := -m32 -ffreestanding -fno-builtin -fno-stack-protector \
+CFLAGS := -std=gnu11 -m32 -ffreestanding -fno-builtin -fno-stack-protector \
           -fno-pic -fno-pie -mno-red-zone -mno-sse -mno-mmx \
           -Wall -Wextra -Werror -O2 -g -Iinclude
 
